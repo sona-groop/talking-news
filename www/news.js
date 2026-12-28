@@ -8,7 +8,7 @@
 // Copyright (C) 2026 Carol and Josh (jhdrummer3).
 "use strict";
 var TN = (function () {
-var VERSION = "1.2.0";
+var VERSION = "1.2.1";
 var NAME = "Talking News";
 var AGENT = "TalkingNews/" + VERSION + " (accessible news reader; github.com/sona-groop/talking-news)";
 var CLAUDE_MODEL = "claude-opus-5-5";

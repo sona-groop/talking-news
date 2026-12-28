@@ -70,7 +70,12 @@ function applyLooks() { document.body.classList.toggle("contrast", !!S.contrast)
 const caster = (() => {
   let audio = null, token = 0, cache = new Map(), pausedAt = null;
   const usePiper = () => WINDOWS && S.newscaster;
+  // The computer's or phone's voice sometimes never says it finished; after this long the show goes on anyway.
   function systemSay(text) {
+    const lim = (3 + String(text).split(/\s+/).length * 0.6 / (S.newsRate || 1)) * 1000;
+    return new Promise(res => { let fin = false; const end = () => { if (!fin) { fin = true; res(); } }; setTimeout(end, lim); systemSay2(text).then(end, end); });
+  }
+  function systemSay2(text) {
     return new Promise(res => {
       if (TEST) { setTimeout(res, 30); return; }
       if (ANDROID) { host.call("say", { text, rate: S.newsRate, voice: S.phoneVoice }).then(res, res); return; }
@@ -93,8 +98,12 @@ const caster = (() => {
       return synth(text).then(url => new Promise(res => {
         if (my !== token) return res(false);
         audio = new Audio(url); audio.playbackRate = 1; audio.volume = 1;
-        audio.onended = () => res(my === token); audio.onerror = () => res(my === token);
-        audio.play().catch(() => res(my === token));
+        const a = audio; let fin = false, last = -1, still = 0;
+        const end = () => { if (fin) return; fin = true; clearInterval(watch); res(my === token); };
+        // A part that stops moving for 10 seconds (and is not paused) is over, so the show never waits forever.
+        const watch = setInterval(() => { if (audio !== a) return end(); if (pausedAt === a) { still = 0; return; } if (a.currentTime === last) { if (++still >= 10) end(); } else { still = 0; last = a.currentTime; } }, 1000);
+        a.onended = end; a.onerror = end;
+        a.play().catch(end);
       }), () => { cache.delete(text); return systemSay(text).then(() => my === token); });
     },
     stop() { token++; if (audio) { audio.pause(); audio = null; } if (ANDROID) host.call("hush", {}).catch(() => {}); else if (window.speechSynthesis) speechSynthesis.cancel(); },

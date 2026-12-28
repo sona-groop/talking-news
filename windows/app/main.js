@@ -61,13 +61,26 @@ async function voiceReady(v) {
   })().finally(() => { delete downloading[v]; });
   return downloading[v];
 }
+// The Piper engine of 2023 (the one in the Windows download) refuses voice files that list
+// two-letter sounds such as "aɪ", which newer voices do. It gets a copy without them.
+const OLD_PIPER = ["piper_phonemize.dll", "libpiper_phonemize.so.1"].some(f => fs.existsSync(path.join(path.dirname(PIPER), f)));
+function oldConfig(model) {
+  const out = model + ".old.json";
+  if (fs.existsSync(out)) return out;
+  const c = JSON.parse(fs.readFileSync(model + ".json", "utf8")), m = c.phoneme_id_map || {};
+  for (const k of Object.keys(m)) if ([...k].length !== 1) delete m[k];
+  fs.writeFileSync(out + ".part", JSON.stringify(c)); fs.renameSync(out + ".part", out);
+  return out;
+}
 async function synth(a) {
   const model = await voiceReady(a.voice);
   const text = String(a.text || "").replace(/\s+/g, " ").slice(0, 6000);
   const out = path.join(os.tmpdir(), "talking-news-" + process.pid + "-" + Math.random().toString(36).slice(2) + ".wav");
   const rate = Math.max(0.5, Math.min(2, Number(a.rate) || 1));
   await new Promise((res, rej) => {
-    const p = spawn(PIPER, ["--model", model, "--output_file", out, "--length_scale", String(1 / rate), "--sentence_silence", "0.25"], { windowsHide: true, cwd: path.dirname(PIPER) });
+    const args = ["--model", model, "--output_file", out, "--length_scale", String(1 / rate), "--sentence_silence", "0.25"];
+    if (OLD_PIPER) args.push("--config", oldConfig(model));
+    const p = spawn(PIPER, args, { windowsHide: true, cwd: path.dirname(PIPER) });
     p.on("error", rej); p.on("exit", code => code === 0 ? res() : rej(new Error("piper " + code)));
     p.stdin.end(text + "\n", "utf8");
   });

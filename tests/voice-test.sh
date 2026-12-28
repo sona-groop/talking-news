@@ -19,7 +19,7 @@ D=":$(cat "$T/displayno")"; [ "$D" != ":0" ] || { echo "Refusing to use the real
 [ -n "${TN_VOICE_CACHE:-}" ] && mkdir -p "$T/data/talking-news" && cp -r "$TN_VOICE_CACHE" "$T/data/talking-news/voices"
 env -i PATH="$PATH" GI_TYPELIB_PATH="${GI_TYPELIB_PATH:-}" XDG_DATA_DIRS="${XDG_DATA_DIRS:-}" GST_PLUGIN_SYSTEM_PATH_1_0="${GST_PLUGIN_SYSTEM_PATH_1_0:-}" GIO_EXTRA_MODULES="${GIO_EXTRA_MODULES:-}" GDK_PIXBUF_MODULE_FILE="${GDK_PIXBUF_MODULE_FILE:-}" \
   HOME="$T/home" XDG_RUNTIME_DIR="$T/run" XDG_CONFIG_HOME="$T/config" XDG_DATA_HOME="$T/data" XDG_CACHE_HOME="$T/cache" \
-  DISPLAY="$D" NO_AT_BRIDGE=1 TN_TEST_AUDIO=1 TN_SELFTEST=1 TN_SELFTEST_PARTS=3 TN_KEEP_WAV="$OUTDIR" TN_PIPER="${TN_PIPER:?set TN_PIPER}" TN_FAKE_NET="$PWD/tests/fixtures" \
+  DISPLAY="$D" NO_AT_BRIDGE=1 TN_TEST_AUDIO=1 TN_SELFTEST=1 TN_SELFTEST_PARTS="${TN_SELFTEST_PARTS:-3}" TN_KEEP_WAV="$OUTDIR" TN_PIPER="${TN_PIPER:?set TN_PIPER}" TN_FAKE_NET="$PWD/tests/fixtures" \
   dbus-run-session -- timeout 600 gjs linux/main.js 2>&1 | grep -E 'SELFTEST|fell back' | sort | uniq -c | head || true
 ls "$T/data/talking-news/voices" 2>/dev/null | sed 's/^/voice file: /'
 ls "$OUTDIR" | wc -l | sed 's/$/ spoken parts kept/'

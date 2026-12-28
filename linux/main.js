@@ -182,18 +182,36 @@ class Sounds {
     if (!GLib.file_test(p, GLib.FileTest.EXISTS)) { GLib.mkdir_with_parents(this.dir, 0o755); GLib.file_set_contents(p, TNS.wav(TNS.make(name))); }
     return p;
   }
+  // Players are kept and used again. A new GStreamer player for every sound keeps its files open
+  // until JavaScript frees it, and a long show could run out of open files.
   play(name) {
     const st = this.win.S; if (!this.ok || !st.sounds || this.playing.size > 8) return;
-    const pb = Gst.ElementFactory.make("playbin", null); if (!pb) return;
+    const idle = this.idle || (this.idle = []);
+    let pb = idle.pop();
+    if (!pb) {
+      pb = Gst.ElementFactory.make("playbin", null); if (!pb) return;
+      const bus = pb.get_bus(); bus.add_signal_watch();
+      bus.connect("message", (_b, msg) => { if (msg.type === Gst.MessageType.EOS || msg.type === Gst.MessageType.ERROR) this.halt(pb); });
+    }
     pb.set_property("uri", GLib.filename_to_uri(this.path(name), null)); pb.set_property("volume", st.volume / 100);
-    const bus = pb.get_bus(); bus.add_signal_watch();
-    bus.connect("message", (_b, msg) => { if (msg.type === Gst.MessageType.EOS || msg.type === Gst.MessageType.ERROR) { pb.set_state(Gst.State.NULL); bus.remove_signal_watch(); this.playing.delete(pb); } });
-    this.playing.add(pb); pb.set_state(Gst.State.PLAYING);
+    this.playing.add(pb); if (pb.set_state(Gst.State.PLAYING) === Gst.StateChangeReturn.FAILURE) this.halt(pb);
   }
-  stopAll() { for (const pb of this.playing) pb.set_state(Gst.State.NULL); this.playing.clear(); }
+  halt(pb) { if (!this.playing.has(pb)) return; pb.set_state(Gst.State.NULL); this.playing.delete(pb); if (this.idle.length < 8) this.idle.push(pb); }
+  stopAll() { for (const pb of [...this.playing]) this.halt(pb); }
 }
 
 // ---- The newscaster: Piper's natural voices, or the computer's voice ---------------------------------------------
+// The Piper engine of 2023 (the one downloaded for Arch, Debian, Ubuntu and Fedora) refuses voice
+// files that list two-letter sounds such as "aɪ", which newer voices  do. It gets a copy without them.
+function isOldPiper(path) { const dir = GLib.path_get_dirname(path); return ["libpiper_phonemize.so.1", "piper_phonemize.dll"].some(f => GLib.file_test(GLib.build_filenamev([dir, f]), GLib.FileTest.EXISTS)); }
+function oldConfig(model) {
+  const out = GLib.build_filenamev([VOICE_DIR, GLib.path_get_basename(model) + ".old.json"]);
+  if (GLib.file_test(out, GLib.FileTest.EXISTS)) return out;
+  const c = JSON.parse(readText(model + ".json")), m = c.phoneme_id_map || {};
+  for (const k of Object.keys(m)) if ([...k].length !== 1) delete m[k];
+  GLib.mkdir_with_parents(VOICE_DIR, 0o755); GLib.file_set_contents(out + ".part", JSON.stringify(c)); GLib.rename(out + ".part", out);
+  return out;
+}
 function isPiper(path) {
   try { const [ok, out, err] = GLib.spawn_sync(null, [path, "--help"], null, GLib.SpawnFlags.SEARCH_PATH, null); const t = new TextDecoder().decode(out) + new TextDecoder().decode(err); return ok && /--model/.test(t) && /output[-_]file/.test(t); } catch (e) { return false; }
 }
@@ -226,7 +244,9 @@ class Caster {
       const keep = GLib.getenv("TN_KEEP_WAV");
       const rate = this.win.S.newsRate;
       try {
-        const proc = Gio.Subprocess.new([this.piper, "--model", model, "--output_file", out, "--length_scale", String(Math.round(1000 / rate) / 1000), "--sentence_silence", "0.25"],
+        const args = [this.piper, "--model", model, "--output_file", out, "--length_scale", String(Math.round(1000 / rate) / 1000), "--sentence_silence", "0.25"];
+        if (isOldPiper(this.piper)) args.push("--config", oldConfig(model));
+        const proc = Gio.Subprocess.new(args,
           Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
         proc.communicate_utf8_async(String(text).replace(/\s+/g, " ") + "\n", null, (pr, r) => {
           try { pr.communicate_utf8_finish(r); } catch (e) { rej(e); return; }
@@ -249,13 +269,29 @@ class Caster {
     return this.synth(text).then(path => new Promise(res => {
       if (my !== this.token) { res(false); return; }
       if (!Gst || Gst.ElementFactory.find("playbin") === null) { res(true); return; }
-      const pb = Gst.ElementFactory.make("playbin", null); pb.set_property("uri", GLib.filename_to_uri(path, null));
-      if (TEST_AUDIO) { const sink = Gst.ElementFactory.make("fakesink", null); sink.set_property("sync", true); pb.set_property("audio-sink", sink); }
-      const bus = pb.get_bus(); bus.add_signal_watch();
-      const finish = ok => { pb.set_state(Gst.State.NULL); bus.remove_signal_watch(); if (this.pb === pb) this.pb = null; this.cache.delete(text); res(ok && my === this.token); };
-      bus.connect("message", (_b, msg) => { if (msg.type === Gst.MessageType.EOS) finish(true); else if (msg.type === Gst.MessageType.ERROR) finish(true); });
-      this.pb = pb; this.pbDone = () => finish(false); pb.set_state(Gst.State.PLAYING);
+      // One player for the newscaster, used again for every part, so no files pile up.
+      const pb = this.player(); pb.set_state(Gst.State.NULL); pb.set_property("uri", GLib.filename_to_uri(path, null));
+      let done = false, lastPos = -1, still = 0, watch = 0;
+      const finish = ok => { if (done) return; done = true; if (watch) GLib.source_remove(watch); pb.set_state(Gst.State.NULL); this.onMsg = null; if (this.pb === pb) this.pb = null; this.cache.delete(text); res(ok && my === this.token); };
+      this.onMsg = msg => { if (msg.type === Gst.MessageType.EOS || msg.type === Gst.MessageType.ERROR) finish(true); };
+      // A part that stops moving for 10 seconds (and is not paused) is over, so the show never waits forever.
+      watch = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+        if (done) return false;
+        if (this.paused) { still = 0; return true; }
+        let pos = -1; try { const [ok, p] = pb.query_position(Gst.Format.TIME); if (ok) pos = p; } catch (e) { pos = -1; }
+        if (pos === lastPos) { if (++still >= 10) { watch = 0; finish(true); return false; } } else { still = 0; lastPos = pos; }
+        return true;
+      });
+      this.pb = pb; this.pbDone = () => finish(false);
+      if (pb.set_state(Gst.State.PLAYING) === Gst.StateChangeReturn.FAILURE) finish(true);
     }), e => { if (TEST_AUDIO) log("newscaster fell back: " + e); this.cache.delete(text); return fallback(); });
+  }
+  player() {
+    if (this.reuse) return this.reuse;
+    const pb = Gst.ElementFactory.make("playbin", null);
+    if (TEST_AUDIO) { const sink = Gst.ElementFactory.make("fakesink", null); sink.set_property("sync", true); pb.set_property("audio-sink", sink); }
+    const bus = pb.get_bus(); bus.add_signal_watch(); bus.connect("message", (_b, msg) => { if (this.onMsg) this.onMsg(msg); });
+    return (this.reuse = pb);
   }
   stop() { this.token++; this.paused = false; if (this.pb) { const f = this.pbDone; this.pb = null; f(); } this.win.speaker.stop(); }
   pause() { if (this.pb) { this.pb.set_state(Gst.State.PAUSED); this.paused = true; return true; } return false; }
@@ -789,7 +825,8 @@ async function selfTest(w) {
   must(w.pageId === "show" && w.parts.length > 8, "the show did not open: " + w.pageId + " " + w.parts.length);
   const sleep = ms => new Promise(r => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { r(); return false; }));
   const parts = parseInt(GLib.getenv("TN_SELFTEST_PARTS") || "0", 10);
-  if (parts) { for (let i = 0; i < 6000 && w.index < parts; i++) await sleep(50); must(w.index >= parts, "the newscaster did not get to part " + parts); w.stopShow(); }
+  if (parts) { for (let i = 0; i < 6000 && w.index < parts; i++) await sleep(50); must(w.index >= parts, "the newscaster did not get to part " + parts); w.stopShow();
+    try { const d = Gio.File.new_for_path("/proc/self/fd").enumerate_children("standard::name", 0, null); let n = 0; while (d.next_file(null)) n++; print("SELFTEST open files after " + parts + " parts: " + n); } catch (e) { /* not Linux */ } }
   else for (let i = 0; i < 400 && !w.finished; i++) await sleep(25);
   if (!parts) must(w.finished, "the show did not play to the end");
   w.stopShow(); w.index = 1; w.render(); await shot("2-show-weather");
