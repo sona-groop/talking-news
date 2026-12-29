@@ -221,6 +221,27 @@ function findPiper() {
   const onPath = GLib.find_program_in_path("piper"); if (onPath && isPiper(onPath)) return onPath;
   return null;
 }
+// Each Piper takes about 100 megabytes, so at most two run at once and at most four lines wait. The
+// newest line goes first; older ones are dropped. Without this, lines skipped quickly piled up until
+// the computer ran out of memory and the screen reader lost its speech.
+const PIPER_MAX = 2, PIPER_WAIT = 4, piperJobs = [];
+let piperRunning = 0;
+function runPiper(args, text) { return new Promise((res, rej) => { piperJobs.push({ args, text, res, rej }); piperNext(); while (piperJobs.length > PIPER_WAIT) piperJobs.shift().rej(new Error("the line is not needed any more")); }); }
+function piperNext() {
+  while (piperRunning < PIPER_MAX && piperJobs.length) {
+    const job = piperJobs.pop(); let proc;
+    try { proc = Gio.Subprocess.new(job.args, Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE); } catch (e) { job.rej(e); continue; }
+    piperRunning++;
+    // One that never finishes is stopped after a minute, so it cannot hold its place forever.
+    let timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => { timer = 0; proc.force_exit(); return false; });
+    proc.communicate_utf8_async(job.text, null, (pr, r) => {
+      if (timer) GLib.source_remove(timer);
+      piperRunning--;
+      try { pr.communicate_utf8_finish(r); if (pr.get_successful()) job.res(); else job.rej(new Error("piper failed")); } catch (e) { job.rej(e); }
+      piperNext();
+    });
+  }
+}
 class Caster {
   constructor(win) { this.win = win; this.piper = SILENT ? null : findPiper(); this.pb = null; this.token = 0; this.cache = new Map(); this.n = 0; this.getting = null; this.paused = false; }
   usePiper() { return !!this.piper && this.win.S.newscaster && !SILENT; }
@@ -246,17 +267,13 @@ class Caster {
       try {
         const args = [this.piper, "--model", model, "--output_file", out, "--length_scale", String(Math.round(1000 / rate) / 1000), "--sentence_silence", "0.25"];
         if (isOldPiper(this.piper)) args.push("--config", oldConfig(model));
-        const proc = Gio.Subprocess.new(args,
-          Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
-        proc.communicate_utf8_async(String(text).replace(/\s+/g, " ") + "\n", null, (pr, r) => {
-          try { pr.communicate_utf8_finish(r); } catch (e) { rej(e); return; }
-          if (!pr.get_successful()) { rej(new Error("piper failed")); return; }
+        runPiper(args, String(text).replace(/\s+/g, " ") + "\n").then(() => {
           if (keep) { try { Gio.File.new_for_path(out).copy(Gio.File.new_for_path(GLib.build_filenamev([keep, "part-" + Date.now() + ".wav"])), Gio.FileCopyFlags.OVERWRITE, null, null); } catch (e) { /* only for tests */ } }
           res(out);
-        });
+        }).catch(rej);
       } catch (e) { rej(e); }
     }));
-    this.cache.set(text, p);
+    this.cache.set(text, p); p.catch(() => { if (this.cache.get(text) === p) this.cache.delete(text); });
     if (this.cache.size > 4) this.cache.delete(this.cache.keys().next().value);   // the files are reused in turn
     return p;
   }
@@ -284,7 +301,7 @@ class Caster {
       });
       this.pb = pb; this.pbDone = () => finish(false);
       if (pb.set_state(Gst.State.PLAYING) === Gst.StateChangeReturn.FAILURE) finish(true);
-    }), e => { if (TEST_AUDIO) log("newscaster fell back: " + e); this.cache.delete(text); return fallback(); });
+    }), e => { if (TEST_AUDIO) log("newscaster fell back: " + e); this.cache.delete(text); return my === this.token ? fallback() : false; });
   }
   player() {
     if (this.reuse) return this.reuse;

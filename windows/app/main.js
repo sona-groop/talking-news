@@ -72,18 +72,31 @@ function oldConfig(model) {
   fs.writeFileSync(out + ".part", JSON.stringify(c)); fs.renameSync(out + ".part", out);
   return out;
 }
+// Each Piper takes about 100 megabytes, so at most two run at once and at most four lines wait. The
+// newest line goes first; older ones are dropped, so lines skipped quickly never fill the memory.
+const PIPER_MAX = 2, PIPER_WAIT = 4, piperJobs = [];
+let piperRunning = 0;
+function runPiper(args, text) { return new Promise((res, rej) => { piperJobs.push({ args, text, res, rej }); piperNext(); while (piperJobs.length > PIPER_WAIT) piperJobs.shift().rej(new Error("the line is not needed any more")); }); }
+function piperNext() {
+  while (piperRunning < PIPER_MAX && piperJobs.length) {
+    const job = piperJobs.pop(); piperRunning++;
+    let over = false;
+    const end = err => { if (over) return; over = true; clearTimeout(timer); piperRunning--; if (err) job.rej(err); else job.res(); piperNext(); };
+    const p = spawn(PIPER, job.args, { windowsHide: true, cwd: path.dirname(PIPER) });
+    const timer = setTimeout(() => p.kill(), 60000);   // one that never finishes cannot hold its place forever
+    p.on("error", end); p.on("exit", code => end(code === 0 ? null : new Error("piper " + code)));
+    p.stdin.on("error", () => { /* it stopped early; its exit says so */ });
+    p.stdin.end(job.text, "utf8");
+  }
+}
 async function synth(a) {
   const model = await voiceReady(a.voice);
   const text = String(a.text || "").replace(/\s+/g, " ").slice(0, 6000);
   const out = path.join(os.tmpdir(), "talking-news-" + process.pid + "-" + Math.random().toString(36).slice(2) + ".wav");
   const rate = Math.max(0.5, Math.min(2, Number(a.rate) || 1));
-  await new Promise((res, rej) => {
-    const args = ["--model", model, "--output_file", out, "--length_scale", String(1 / rate), "--sentence_silence", "0.25"];
-    if (OLD_PIPER) args.push("--config", oldConfig(model));
-    const p = spawn(PIPER, args, { windowsHide: true, cwd: path.dirname(PIPER) });
-    p.on("error", rej); p.on("exit", code => code === 0 ? res() : rej(new Error("piper " + code)));
-    p.stdin.end(text + "\n", "utf8");
-  });
+  const args = ["--model", model, "--output_file", out, "--length_scale", String(1 / rate), "--sentence_silence", "0.25"];
+  if (OLD_PIPER) args.push("--config", oldConfig(model));
+  await runPiper(args, text + "\n");
   const wav = fs.readFileSync(out); fs.unlink(out, () => {});
   if (TEST) console.log("SELFTEST synth " + wav.length + " bytes");
   return { wav: wav.toString("base64") };

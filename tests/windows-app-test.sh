@@ -6,6 +6,7 @@
 # The newscaster is the Linux Piper (TN_PIPER). Answers come from tests/fixtures.
 #   nix-shell -p electron xvfb dbus --run 'TN_PIPER=/path/to/piper bash tests/windows-app-test.sh [voice.onnx]'
 set -euo pipefail
+echo 900 > /proc/self/oom_score_adj 2>/dev/null || true   # if memory runs out, this test stops first, not the screen reader
 cd "$(dirname "$0")/.."
 T=$(mktemp -d /tmp/tn-wt.XXXXXX)
 trap 'kill ${XPID:-} 2>/dev/null || true; rm -rf "$T"' EXIT

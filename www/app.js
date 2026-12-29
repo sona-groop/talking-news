@@ -86,6 +86,7 @@ const caster = (() => {
   function synth(text) {
     if (cache.has(text)) return cache.get(text);
     const p = host.call("synth", { text, voice: S.voice, rate: S.newsRate }).then(r => URL.createObjectURL(new Blob([Uint8Array.from(atob(r.wav), c => c.charCodeAt(0))], { type: "audio/wav" })));
+    p.catch(() => { if (cache.get(text) === p) cache.delete(text); });
     cache.set(text, p); if (cache.size > 6) { const k = cache.keys().next().value; cache.get(k).then(u => URL.revokeObjectURL(u), () => {}); cache.delete(k); }
     return p;
   }
@@ -104,7 +105,7 @@ const caster = (() => {
         const watch = setInterval(() => { if (audio !== a) return end(); if (pausedAt === a) { still = 0; return; } if (a.currentTime === last) { if (++still >= 10) end(); } else { still = 0; last = a.currentTime; } }, 1000);
         a.onended = end; a.onerror = end;
         a.play().catch(end);
-      }), () => { cache.delete(text); return systemSay(text).then(() => my === token); });
+      }), () => { cache.delete(text); if (my !== token) return false; return systemSay(text).then(() => my === token); });
     },
     stop() { token++; if (audio) { audio.pause(); audio = null; } if (ANDROID) host.call("hush", {}).catch(() => {}); else if (window.speechSynthesis) speechSynthesis.cancel(); },
     canPause() { return !!audio; },
