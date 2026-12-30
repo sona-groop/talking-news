@@ -221,6 +221,32 @@ function findPiper() {
   const onPath = GLib.find_program_in_path("piper"); if (onPath && isPiper(onPath)) return onPath;
   return null;
 }
+// The voices that list two-letter sounds learned "aɪ", "eɪ" and "oʊ" as one sound each. The old engine splits them,
+// and then "time" sounds like "Tim". So it is asked first how it would say the line (that takes only a moment), and
+// then gets these sounds, with a sign of its own for each of the two-letter ones. It gets one sentence at a time,
+// each for a file of its own: a long line in one piece would need gigabytes of memory.
+function soundConfig(model) {
+  const out = GLib.build_filenamev([VOICE_DIR, GLib.path_get_basename(model) + ".sounds.json"]), c = JSON.parse(readText(model + ".json")), m = c.phoneme_id_map || {};
+  const two = Object.keys(m).filter(k => [...k].length > 1); if (!two.length) return null;
+  if (!GLib.file_test(out, GLib.FileTest.EXISTS)) {
+    two.forEach((k, i) => { m[String.fromCharCode(0xE000 + i)] = m[k]; delete m[k]; }); c.phoneme_type = "text";
+    GLib.mkdir_with_parents(VOICE_DIR, 0o755); GLib.file_set_contents(out + ".part", JSON.stringify(c)); GLib.rename(out + ".part", out);
+  }
+  return { file: out, two };
+}
+function joinWavs(files, out) {
+  const parts = files.map(f => GLib.file_get_contents(f)[1]), n = parts.reduce((t, b) => t + b.length - 44, 0), all = new Uint8Array(44 + n), v = new DataView(all.buffer); let at = 44;
+  all.set(parts[0].subarray(0, 44)); v.setUint32(4, 36 + n, true); v.setUint32(40, n, true); for (const b of parts) { all.set(b.subarray(44), at); at += b.length - 44; }
+  GLib.file_set_contents(out, all);
+}
+function soundsOf(said, two) { const l = []; String(said || "").replace(/Converting \d+ phoneme\(s\) to ids: ([^\r\n]+)/g, (_, p) => { two.forEach((k, i) => { p = p.split(k).join(String.fromCharCode(0xE000 + i)); }); if (p.trim()) l.push(p.trim()); }); return l; }
+async function runOldPiper(args, model, text) {
+  const s = soundConfig(model), plain = ["--config", oldConfig(model)]; if (!s) return runPiper(args.concat(plain), text);
+  const first = args.slice(), at = first.indexOf("--output_file") + 1, tmp = first[at] + ".first.wav"; first[at] = tmp; first[first.indexOf("--length_scale") + 1] = "0.05";
+  const sounds = soundsOf(await runPiper(first.concat(plain, "--debug"), text).finally(() => GLib.unlink(tmp)), s.two); if (!sounds.length) return runPiper(args.concat(plain), text);
+  const out = args[at], files = sounds.map((_, i) => out + "." + i + ".wav");
+  try { await runPiper(args.concat("--config", s.file, "--json-input"), sounds.map((t, i) => JSON.stringify({ text: t, output_file: files[i] })).join("\n") + "\n"); joinWavs(files, out); } finally { files.forEach(f => GLib.unlink(f)); }
+}
 // Each Piper takes about 100 megabytes, so at most two run at once and at most four lines wait. The
 // newest line goes first; older ones are dropped. Without this, lines skipped quickly piled up until
 // the computer ran out of memory and the screen reader lost its speech.
@@ -230,14 +256,14 @@ function runPiper(args, text) { return new Promise((res, rej) => { piperJobs.pus
 function piperNext() {
   while (piperRunning < PIPER_MAX && piperJobs.length) {
     const job = piperJobs.pop(); let proc;
-    try { proc = Gio.Subprocess.new(job.args, Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE); } catch (e) { job.rej(e); continue; }
+    try { proc = Gio.Subprocess.new(job.args, Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_PIPE); } catch (e) { job.rej(e); continue; }
     piperRunning++;
     // One that never finishes is stopped after a minute, so it cannot hold its place forever.
     let timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => { timer = 0; proc.force_exit(); return false; });
     proc.communicate_utf8_async(job.text, null, (pr, r) => {
       if (timer) GLib.source_remove(timer);
       piperRunning--;
-      try { pr.communicate_utf8_finish(r); if (pr.get_successful()) job.res(); else job.rej(new Error("piper failed")); } catch (e) { job.rej(e); }
+      try { const said = pr.communicate_utf8_finish(r)[2]; if (pr.get_successful()) job.res(said); else job.rej(new Error("piper failed")); } catch (e) { job.rej(e); }
       piperNext();
     });
   }
@@ -266,8 +292,8 @@ class Caster {
       const rate = this.win.S.newsRate;
       try {
         const args = [this.piper, "--model", model, "--output_file", out, "--length_scale", String(Math.round(1000 / rate) / 1000), "--sentence_silence", "0.25"];
-        if (isOldPiper(this.piper)) args.push("--config", oldConfig(model));
-        runPiper(args, String(text).replace(/\s+/g, " ") + "\n").then(() => {
+        const line = String(text).replace(/\s+/g, " ") + "\n";
+        (isOldPiper(this.piper) ? runOldPiper(args, model, line) : runPiper(args, line)).then(() => {
           if (keep) { try { Gio.File.new_for_path(out).copy(Gio.File.new_for_path(GLib.build_filenamev([keep, "part-" + Date.now() + ".wav"])), Gio.FileCopyFlags.OVERWRITE, null, null); } catch (e) { /* only for tests */ } }
           res(out);
         }).catch(rej);
